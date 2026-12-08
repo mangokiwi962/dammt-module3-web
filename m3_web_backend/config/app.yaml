@@ -1,0 +1,19 @@
+server:
+  port: 8301
+  cookie_name: "access_token"
+  jwt_ttl_seconds: 3600
+
+storage:
+  db_path: "/app/data/m3.db"
+  scripts_dir: "/app/data/scripts"
+  log_file: "/app/logs/backend.log"
+
+cors:
+  allowed_origins:
+    - "http://localhost:8300"
+    - "http://localhost:8080"
+    - "http://localhost:5173"
+    - "http://127.0.0.1:5173"
+
+defaults:
+  seed_demo_data: true

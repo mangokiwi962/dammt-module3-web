@@ -1,0 +1,43 @@
+services:
+  m3_web_backend:
+    build:
+      context: ./m3_web_backend
+      dockerfile: Dockerfile
+    image: m3_web_backend:v1.0.0
+    container_name: m3_web_backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PORT: ${M3_BACKEND_PORT:-8301}
+      DB_PATH: /app/data/m3.db
+      SCRIPTS_DIR: /app/data/scripts
+      LOG_FILE: /app/logs/backend.log
+    ports:
+      - "${M3_BACKEND_PORT:-8301}:${M3_BACKEND_PORT:-8301}"
+    volumes:
+      - ./m3_web_backend/config:/app/config:ro
+      - ./m3_web_backend/data:/app/data
+      - ./m3_web_backend/logs:/app/logs
+    healthcheck:
+      test: ["CMD", "/app/server", "-healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - proxy_system
+
+networks:
+  proxy_system:
+    external: true

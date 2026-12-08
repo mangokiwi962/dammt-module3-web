@@ -1,0 +1,11 @@
+.env
+m3_web_backend/data/*.db
+m3_web_backend/data/*.db-shm
+m3_web_backend/data/*.db-wal
+m3_web_backend/data/scripts/*
+!m3_web_backend/data/.gitkeep
+!m3_web_backend/data/scripts/.gitkeep
+m3_web_backend/logs/*.log
+!m3_web_backend/logs/.gitkeep
+*.exe
+*.out
