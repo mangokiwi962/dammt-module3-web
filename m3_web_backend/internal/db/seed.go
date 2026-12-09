@@ -72,16 +72,15 @@ func Seed(conn *sql.DB) error {
 		}
 	}
 
-	// Seed example site_google matching Lâm & Module 1/2/3 contracts.
 	if _, err := conn.Exec(
-		`INSERT OR IGNORE INTO sites (site_id, name, target_url, path_prefix, host, port, auth_required, assigned_scripts, status, created_at, updated_at)
-		 VALUES ('site_google', 'Google Search Proxy', 'https://www.google.com', '/google', 'google.proxy.local', 8080, 1, '[]', 'active', ?, ?)`,
+		`INSERT OR IGNORE INTO sites (site_id, name, target_url, path_prefix, strip_path_prefix, host, port, auth_required, assigned_scripts, asset_proxy_enabled, status, created_at, updated_at)
+		 VALUES ('site_google', 'Google Search Proxy', 'https://www.google.com', '/google', 1, 'google.proxy.local', 8080, 1, '[]', 1, 'active', ?, ?)`,
 		now, now,
 	); err != nil {
 		return fmt.Errorf("seed site_google: %w", err)
 	}
 
-	snapshotJSON := `{"site_id":"site_google","name":"Google Search Proxy","target_url":"https://www.google.com","path_prefix":"/google","host":"google.proxy.local","port":8080,"auth_required":true,"assigned_scripts":[],"status":"active","created_at":"` + now + `","updated_at":"` + now + `"}`
+	snapshotJSON := `{"site_id":"site_google","name":"Google Search Proxy","target_url":"https://www.google.com","path_prefix":"/google","strip_path_prefix":true,"host":"google.proxy.local","port":8080,"auth_required":true,"assigned_scripts":[],"asset_proxy_enabled":true,"status":"active","created_at":"` + now + `","updated_at":"` + now + `"}`
 	if _, err := conn.Exec(
 		`INSERT OR IGNORE INTO site_versions (site_id, version, snapshot_json, changed_fields, created_at)
 		 VALUES ('site_google', 1, ?, '["initial"]', ?)`,
@@ -90,7 +89,6 @@ func Seed(conn *sql.DB) error {
 		return fmt.Errorf("seed site_version: %w", err)
 	}
 
-	// Seed Minh's initial site permissions.
 	perms := []struct {
 		id        string
 		roleID    string
@@ -111,7 +109,6 @@ func Seed(conn *sql.DB) error {
 		}
 	}
 
-	// Seed default sensitive route for Module 4.
 	if _, err := conn.Exec(
 		`INSERT OR IGNORE INTO sensitive_routes (route_id, site_id, path, match_type, methods_json, category)
 		 VALUES ('sr_001', 'site_google', '/login', 'prefix', '["POST"]', 'auth')`,
@@ -119,23 +116,23 @@ func Seed(conn *sql.DB) error {
 		return fmt.Errorf("seed sensitive route: %w", err)
 	}
 
-	// Seed default rate limits & quotas matching Module 5's email.
+	// Default rate limits matching Module 5's config/rules.json and Row 14.
 	if _, err := conn.Exec(
-		`INSERT OR IGNORE INTO rate_limit_rules (rule_id, endpoint, limit_requests, time_window_seconds) VALUES
-		 ('rl_001', '/api', 10, 1),
-		 ('rl_002', '/static', 100, 1)`,
+		`INSERT OR IGNORE INTO rate_limit_rules (rule_id, endpoint, limit_requests, time_window_seconds, limits_json) VALUES
+		 ('rl_001', '/api', 10, 1, '[{"limit_requests":10,"period":"second"},{"limit_requests":50,"period":"minute"}]'),
+		 ('rl_002', '/static', 100, 1, '[{"limit_requests":100,"time_window_seconds":1}]')`,
 	); err != nil {
 		return fmt.Errorf("seed rate limits: %w", err)
 	}
 	if _, err := conn.Exec(
 		`INSERT OR IGNORE INTO quota_rules (quota_id, user_id, max_bandwidth_mb, reset_period) VALUES
 		 ('q_001', 'vip_user_1', 1024, 'monthly'),
-		 ('q_002', 'normal_user', 50, 'daily')`,
+		 ('q_002', 'normal_user', 50, 'daily'),
+		 ('q_003', 'user_001', 50, 'daily')`,
 	); err != nil {
 		return fmt.Errorf("seed quotas: %w", err)
 	}
 
-	// Initialize metadata counters and mark DB as seeded so user deletions persist.
 	_, _ = conn.Exec(`INSERT OR IGNORE INTO app_meta (key, value, updated_at) VALUES ('config_version', '1', ?)`, now)
 	_, _ = conn.Exec(`INSERT OR IGNORE INTO app_meta (key, value, updated_at) VALUES ('sensitive_routes_version', '1', ?)`, now)
 	_, _ = conn.Exec(`INSERT OR REPLACE INTO app_meta (key, value, updated_at) VALUES ('seeded_v1', '1', ?)`, now)

@@ -1,6 +1,7 @@
 server:
   port: 8301
   cookie_name: "access_token"
+  login_url: "/login"
   jwt_ttl_seconds: 3600
 
 storage:

@@ -11,7 +11,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// Open initializes the SQLite database file, configures pragmas, and creates tables.
+// Open initializes the SQLite database file, configures pragmas, and creates or upgrades tables.
 func Open(dbPath string) (*sql.DB, error) {
 	if dbPath != ":memory:" {
 		dir := filepath.Dir(dbPath)
@@ -24,7 +24,6 @@ func Open(dbPath string) (*sql.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	// Single writer connection prevents SQLITE_BUSY locking under concurrent Gin handlers.
 	conn.SetMaxOpenConns(1)
 
 	pragmas := []string{
@@ -78,10 +77,19 @@ CREATE TABLE IF NOT EXISTS sites (
 	name TEXT NOT NULL,
 	target_url TEXT NOT NULL,
 	path_prefix TEXT NOT NULL DEFAULT '',
+	strip_path_prefix INTEGER NOT NULL DEFAULT 1,
 	host TEXT NOT NULL DEFAULT '',
 	port INTEGER NOT NULL DEFAULT 0,
 	auth_required INTEGER NOT NULL DEFAULT 0,
 	assigned_scripts TEXT NOT NULL DEFAULT '[]',
+	asset_proxy_enabled INTEGER NOT NULL DEFAULT 1,
+	flaresolverr_enabled INTEGER NOT NULL DEFAULT 0,
+	flaresolverr_max_timeout_ms INTEGER NOT NULL DEFAULT 0,
+	contract_a_timeout_ms INTEGER NOT NULL DEFAULT 0,
+	max_intercept_body_bytes INTEGER NOT NULL DEFAULT 0,
+	credential_injection INTEGER NOT NULL DEFAULT 0,
+	cred_type TEXT NOT NULL DEFAULT '[]',
+	cache_ttl_seconds INTEGER NOT NULL DEFAULT 0,
 	status TEXT NOT NULL DEFAULT 'active',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
@@ -160,7 +168,8 @@ CREATE TABLE IF NOT EXISTS rate_limit_rules (
 	rule_id TEXT PRIMARY KEY,
 	endpoint TEXT NOT NULL UNIQUE,
 	limit_requests INTEGER NOT NULL,
-	time_window_seconds INTEGER NOT NULL
+	time_window_seconds INTEGER NOT NULL,
+	limits_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS quota_rules (
@@ -172,6 +181,51 @@ CREATE TABLE IF NOT EXISTS quota_rules (
 `
 	if _, err := conn.Exec(schema); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
+	}
+
+	// Safely add columns when upgrading an existing SQLite database created before integration updates.
+	siteCols := map[string]string{
+		"strip_path_prefix":           "INTEGER NOT NULL DEFAULT 1",
+		"asset_proxy_enabled":         "INTEGER NOT NULL DEFAULT 1",
+		"flaresolverr_enabled":        "INTEGER NOT NULL DEFAULT 0",
+		"flaresolverr_max_timeout_ms": "INTEGER NOT NULL DEFAULT 0",
+		"contract_a_timeout_ms":       "INTEGER NOT NULL DEFAULT 0",
+		"max_intercept_body_bytes":    "INTEGER NOT NULL DEFAULT 0",
+		"credential_injection":        "INTEGER NOT NULL DEFAULT 0",
+		"cred_type":                   "TEXT NOT NULL DEFAULT '[]'",
+		"cache_ttl_seconds":           "INTEGER NOT NULL DEFAULT 0",
+	}
+	for col, def := range siteCols {
+		if err := ensureColumn(conn, "sites", col, def); err != nil {
+			return err
+		}
+	}
+	if err := ensureColumn(conn, "rate_limit_rules", "limits_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func ensureColumn(conn *sql.DB, table, column, definition string) error {
+	rows, err := conn.Query(fmt.Sprintf("PRAGMA table_info(%s);", table))
+	if err != nil {
+		return fmt.Errorf("pragma table_info %s: %w", table, err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == column {
+			return nil
+		}
+	}
+	if _, err := conn.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s;", table, column, definition)); err != nil {
+		return fmt.Errorf("alter %s add %s: %w", table, column, err)
 	}
 	return nil
 }

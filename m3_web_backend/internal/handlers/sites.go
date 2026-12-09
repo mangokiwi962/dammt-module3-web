@@ -26,15 +26,24 @@ type SiteHandler struct {
 }
 
 type siteUpsertInput struct {
-	SiteID          string   `json:"site_id"`
-	Name            string   `json:"name"`
-	TargetURL       string   `json:"target_url"`
-	PathPrefix      string   `json:"path_prefix"`
-	Host            string   `json:"host"`
-	Port            int      `json:"port"`
-	AuthRequired    *bool    `json:"auth_required"`
-	AssignedScripts []string `json:"assigned_scripts"`
-	Status          string   `json:"status"`
+	SiteID                 string   `json:"site_id"`
+	Name                   string   `json:"name"`
+	TargetURL              string   `json:"target_url"`
+	PathPrefix             string   `json:"path_prefix"`
+	StripPathPrefix        *bool    `json:"strip_path_prefix"`
+	Host                   string   `json:"host"`
+	Port                   int      `json:"port"`
+	AuthRequired           *bool    `json:"auth_required"`
+	AssignedScripts        []string `json:"assigned_scripts"`
+	AssetProxyEnabled      *bool    `json:"asset_proxy_enabled"`
+	FlareSolverrEnabled    *bool    `json:"flaresolverr_enabled"`
+	FlareSolverrMaxTimeout *int     `json:"flaresolverr_max_timeout_ms"`
+	ContractATimeoutMs     *int     `json:"contract_a_timeout_ms"`
+	MaxInterceptBodyBytes  *int64   `json:"max_intercept_body_bytes"`
+	CredentialInjection    *bool    `json:"credential_injection"`
+	CredType               []string `json:"cred_type"`
+	CacheTTLSeconds        *int     `json:"cache_ttl_seconds"`
+	Status                 string   `json:"status"`
 }
 
 type rollbackRequest struct {
@@ -73,6 +82,12 @@ func validateSiteInput(in *siteUpsertInput, isCreate bool) string {
 	if in.PathPrefix != "" && !strings.HasPrefix(in.PathPrefix, "/") {
 		return "path_prefix must start with '/'"
 	}
+	if in.ContractATimeoutMs != nil && *in.ContractATimeoutMs < 0 {
+		return "contract_a_timeout_ms must be >= 0"
+	}
+	if in.MaxInterceptBodyBytes != nil && *in.MaxInterceptBodyBytes < 0 {
+		return "max_intercept_body_bytes must be >= 0"
+	}
 	if in.Status == "" {
 		in.Status = "active"
 	} else if in.Status != "active" && in.Status != "inactive" {
@@ -81,14 +96,16 @@ func validateSiteInput(in *siteUpsertInput, isCreate bool) string {
 	if in.AssignedScripts == nil {
 		in.AssignedScripts = []string{}
 	}
+	if in.CredType == nil {
+		in.CredType = []string{}
+	}
 	return ""
 }
 
+const siteSelectColumns = `site_id, name, target_url, path_prefix, strip_path_prefix, host, port, auth_required, assigned_scripts, asset_proxy_enabled, flaresolverr_enabled, flaresolverr_max_timeout_ms, contract_a_timeout_ms, max_intercept_body_bytes, credential_injection, cred_type, cache_ttl_seconds, status, created_at, updated_at`
+
 func (h *SiteHandler) List(c *gin.Context) {
-	rows, err := h.DB.Query(
-		`SELECT site_id, name, target_url, path_prefix, host, port, auth_required, assigned_scripts, status, created_at, updated_at
-		 FROM sites ORDER BY created_at ASC`,
-	)
+	rows, err := h.DB.Query(`SELECT ` + siteSelectColumns + ` FROM sites ORDER BY created_at ASC`)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to query sites"})
 		return
@@ -138,31 +155,31 @@ func (h *SiteHandler) Create(c *gin.Context) {
 		return
 	}
 
-	authReq := false
-	if in.AuthRequired != nil {
-		authReq = *in.AuthRequired
-	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	site := models.Site{
-		SiteID:          in.SiteID,
-		Name:            in.Name,
-		TargetURL:       in.TargetURL,
-		PathPrefix:      in.PathPrefix,
-		Host:            in.Host,
-		Port:            in.Port,
-		AuthRequired:    authReq,
-		AssignedScripts: in.AssignedScripts,
-		Status:          in.Status,
-		CreatedAt:       now,
-		UpdatedAt:       now,
+		SiteID:                 in.SiteID,
+		Name:                   in.Name,
+		TargetURL:              in.TargetURL,
+		PathPrefix:             in.PathPrefix,
+		StripPathPrefix:        boolOrDefault(in.StripPathPrefix, true),
+		Host:                   in.Host,
+		Port:                   in.Port,
+		AuthRequired:           boolOrDefault(in.AuthRequired, false),
+		AssignedScripts:        in.AssignedScripts,
+		AssetProxyEnabled:      boolOrDefault(in.AssetProxyEnabled, true),
+		FlareSolverrEnabled:    boolOrDefault(in.FlareSolverrEnabled, false),
+		FlareSolverrMaxTimeout: intOrDefault(in.FlareSolverrMaxTimeout, 0),
+		ContractATimeoutMs:     intOrDefault(in.ContractATimeoutMs, 0),
+		MaxInterceptBodyBytes:  int64OrDefault(in.MaxInterceptBodyBytes, 0),
+		CredentialInjection:    boolOrDefault(in.CredentialInjection, false),
+		CredType:               in.CredType,
+		CacheTTLSeconds:        intOrDefault(in.CacheTTLSeconds, 0),
+		Status:                 in.Status,
+		CreatedAt:              now,
+		UpdatedAt:              now,
 	}
 
-	scriptsJSON, _ := json.Marshal(site.AssignedScripts)
-	if _, err := h.DB.Exec(
-		`INSERT INTO sites (site_id, name, target_url, path_prefix, host, port, auth_required, assigned_scripts, status, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		site.SiteID, site.Name, site.TargetURL, site.PathPrefix, site.Host, site.Port, boolToInt(site.AuthRequired), string(scriptsJSON), site.Status, site.CreatedAt, site.UpdatedAt,
-	); err != nil {
+	if err := h.insertSite(site); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save site"})
 		return
 	}
@@ -193,37 +210,40 @@ func (h *SiteHandler) Update(c *gin.Context) {
 	if in.AssignedScripts == nil {
 		in.AssignedScripts = existing.AssignedScripts
 	}
+	if in.CredType == nil {
+		in.CredType = existing.CredType
+	}
 	if msg := validateSiteInput(&in, false); msg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
 		return
 	}
 
-	authReq := existing.AuthRequired
-	if in.AuthRequired != nil {
-		authReq = *in.AuthRequired
-	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	updated := models.Site{
-		SiteID:          siteID,
-		Name:            in.Name,
-		TargetURL:       in.TargetURL,
-		PathPrefix:      in.PathPrefix,
-		Host:            in.Host,
-		Port:            in.Port,
-		AuthRequired:    authReq,
-		AssignedScripts: in.AssignedScripts,
-		Status:          in.Status,
-		CreatedAt:       existing.CreatedAt,
-		UpdatedAt:       now,
+		SiteID:                 siteID,
+		Name:                   in.Name,
+		TargetURL:              in.TargetURL,
+		PathPrefix:             in.PathPrefix,
+		StripPathPrefix:        boolOrDefault(in.StripPathPrefix, existing.StripPathPrefix),
+		Host:                   in.Host,
+		Port:                   in.Port,
+		AuthRequired:           boolOrDefault(in.AuthRequired, existing.AuthRequired),
+		AssignedScripts:        in.AssignedScripts,
+		AssetProxyEnabled:      boolOrDefault(in.AssetProxyEnabled, existing.AssetProxyEnabled),
+		FlareSolverrEnabled:    boolOrDefault(in.FlareSolverrEnabled, existing.FlareSolverrEnabled),
+		FlareSolverrMaxTimeout: intOrDefault(in.FlareSolverrMaxTimeout, existing.FlareSolverrMaxTimeout),
+		ContractATimeoutMs:     intOrDefault(in.ContractATimeoutMs, existing.ContractATimeoutMs),
+		MaxInterceptBodyBytes:  int64OrDefault(in.MaxInterceptBodyBytes, existing.MaxInterceptBodyBytes),
+		CredentialInjection:    boolOrDefault(in.CredentialInjection, existing.CredentialInjection),
+		CredType:               in.CredType,
+		CacheTTLSeconds:        intOrDefault(in.CacheTTLSeconds, existing.CacheTTLSeconds),
+		Status:                 in.Status,
+		CreatedAt:              existing.CreatedAt,
+		UpdatedAt:              now,
 	}
 
 	changed := diffSiteFields(existing, updated)
-	scriptsJSON, _ := json.Marshal(updated.AssignedScripts)
-	if _, err := h.DB.Exec(
-		`UPDATE sites SET name = ?, target_url = ?, path_prefix = ?, host = ?, port = ?, auth_required = ?, assigned_scripts = ?, status = ?, updated_at = ?
-		 WHERE site_id = ?`,
-		updated.Name, updated.TargetURL, updated.PathPrefix, updated.Host, updated.Port, boolToInt(updated.AuthRequired), string(scriptsJSON), updated.Status, updated.UpdatedAt, siteID,
-	); err != nil {
+	if err := h.updateSiteRow(updated); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update site"})
 		return
 	}
@@ -280,6 +300,9 @@ func (h *SiteHandler) ListVersions(c *gin.Context) {
 		if sv.Snapshot.AssignedScripts == nil {
 			sv.Snapshot.AssignedScripts = []string{}
 		}
+		if sv.Snapshot.CredType == nil {
+			sv.Snapshot.CredType = []string{}
+		}
 		sv.ChangedFields = decodeStringSlice(changedRaw)
 		versions = append(versions, sv)
 	}
@@ -320,6 +343,9 @@ func (h *SiteHandler) Rollback(c *gin.Context) {
 	if restored.AssignedScripts == nil {
 		restored.AssignedScripts = []string{}
 	}
+	if restored.CredType == nil {
+		restored.CredType = []string{}
+	}
 
 	existing, err := h.findSite(siteID)
 	if err == nil {
@@ -328,12 +354,7 @@ func (h *SiteHandler) Rollback(c *gin.Context) {
 	restored.SiteID = siteID
 	restored.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 
-	scriptsJSON, _ := json.Marshal(restored.AssignedScripts)
-	if _, err := h.DB.Exec(
-		`UPDATE sites SET name = ?, target_url = ?, path_prefix = ?, host = ?, port = ?, auth_required = ?, assigned_scripts = ?, status = ?, updated_at = ?
-		 WHERE site_id = ?`,
-		restored.Name, restored.TargetURL, restored.PathPrefix, restored.Host, restored.Port, boolToInt(restored.AuthRequired), string(scriptsJSON), restored.Status, restored.UpdatedAt, siteID,
-	); err != nil {
+	if err := h.updateSiteRow(restored); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to rollback site"})
 		return
 	}
@@ -343,12 +364,37 @@ func (h *SiteHandler) Rollback(c *gin.Context) {
 	c.JSON(http.StatusOK, restored)
 }
 
-func (h *SiteHandler) findSite(siteID string) (models.Site, error) {
-	row := h.DB.QueryRow(
-		`SELECT site_id, name, target_url, path_prefix, host, port, auth_required, assigned_scripts, status, created_at, updated_at
-		 FROM sites WHERE site_id = ?`,
-		siteID,
+func (h *SiteHandler) insertSite(site models.Site) error {
+	scriptsJSON, _ := json.Marshal(site.AssignedScripts)
+	credTypeJSON, _ := json.Marshal(site.CredType)
+	_, err := h.DB.Exec(
+		`INSERT INTO sites (`+siteSelectColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		site.SiteID, site.Name, site.TargetURL, site.PathPrefix, boolToInt(site.StripPathPrefix),
+		site.Host, site.Port, boolToInt(site.AuthRequired), string(scriptsJSON),
+		boolToInt(site.AssetProxyEnabled), boolToInt(site.FlareSolverrEnabled), site.FlareSolverrMaxTimeout,
+		site.ContractATimeoutMs, site.MaxInterceptBodyBytes, boolToInt(site.CredentialInjection),
+		string(credTypeJSON), site.CacheTTLSeconds, site.Status, site.CreatedAt, site.UpdatedAt,
 	)
+	return err
+}
+
+func (h *SiteHandler) updateSiteRow(site models.Site) error {
+	scriptsJSON, _ := json.Marshal(site.AssignedScripts)
+	credTypeJSON, _ := json.Marshal(site.CredType)
+	_, err := h.DB.Exec(
+		`UPDATE sites SET name = ?, target_url = ?, path_prefix = ?, strip_path_prefix = ?, host = ?, port = ?, auth_required = ?, assigned_scripts = ?, asset_proxy_enabled = ?, flaresolverr_enabled = ?, flaresolverr_max_timeout_ms = ?, contract_a_timeout_ms = ?, max_intercept_body_bytes = ?, credential_injection = ?, cred_type = ?, cache_ttl_seconds = ?, status = ?, updated_at = ?
+		 WHERE site_id = ?`,
+		site.Name, site.TargetURL, site.PathPrefix, boolToInt(site.StripPathPrefix),
+		site.Host, site.Port, boolToInt(site.AuthRequired), string(scriptsJSON),
+		boolToInt(site.AssetProxyEnabled), boolToInt(site.FlareSolverrEnabled), site.FlareSolverrMaxTimeout,
+		site.ContractATimeoutMs, site.MaxInterceptBodyBytes, boolToInt(site.CredentialInjection),
+		string(credTypeJSON), site.CacheTTLSeconds, site.Status, site.UpdatedAt, site.SiteID,
+	)
+	return err
+}
+
+func (h *SiteHandler) findSite(siteID string) (models.Site, error) {
+	row := h.DB.QueryRow(`SELECT `+siteSelectColumns+` FROM sites WHERE site_id = ?`, siteID)
 	return scanSite(row)
 }
 
@@ -371,17 +417,24 @@ type siteScanner interface {
 
 func scanSite(s siteScanner) (models.Site, error) {
 	var site models.Site
-	var authInt int
-	var scriptsRaw string
+	var stripInt, authInt, assetInt, flareInt, credInjInt int
+	var scriptsRaw, credTypeRaw string
 	err := s.Scan(
-		&site.SiteID, &site.Name, &site.TargetURL, &site.PathPrefix, &site.Host,
-		&site.Port, &authInt, &scriptsRaw, &site.Status, &site.CreatedAt, &site.UpdatedAt,
+		&site.SiteID, &site.Name, &site.TargetURL, &site.PathPrefix, &stripInt,
+		&site.Host, &site.Port, &authInt, &scriptsRaw, &assetInt,
+		&flareInt, &site.FlareSolverrMaxTimeout, &site.ContractATimeoutMs, &site.MaxInterceptBodyBytes,
+		&credInjInt, &credTypeRaw, &site.CacheTTLSeconds, &site.Status, &site.CreatedAt, &site.UpdatedAt,
 	)
 	if err != nil {
 		return models.Site{}, err
 	}
+	site.StripPathPrefix = stripInt == 1
 	site.AuthRequired = authInt == 1
+	site.AssetProxyEnabled = assetInt == 1
+	site.FlareSolverrEnabled = flareInt == 1
+	site.CredentialInjection = credInjInt == 1
 	site.AssignedScripts = decodeStringSlice(scriptsRaw)
+	site.CredType = decodeStringSlice(credTypeRaw)
 	return site, nil
 }
 
@@ -405,6 +458,15 @@ func diffSiteFields(a, b models.Site) []string {
 	if a.AuthRequired != b.AuthRequired {
 		changed = append(changed, "auth_required")
 	}
+	if a.CredentialInjection != b.CredentialInjection {
+		changed = append(changed, "credential_injection")
+	}
+	if a.ContractATimeoutMs != b.ContractATimeoutMs {
+		changed = append(changed, "contract_a_timeout_ms")
+	}
+	if a.MaxInterceptBodyBytes != b.MaxInterceptBodyBytes {
+		changed = append(changed, "max_intercept_body_bytes")
+	}
 	if a.Status != b.Status {
 		changed = append(changed, "status")
 	}
@@ -419,4 +481,25 @@ func boolToInt(v bool) int {
 		return 1
 	}
 	return 0
+}
+
+func boolOrDefault(ptr *bool, fallback bool) bool {
+	if ptr != nil {
+		return *ptr
+	}
+	return fallback
+}
+
+func intOrDefault(ptr *int, fallback int) int {
+	if ptr != nil {
+		return *ptr
+	}
+	return fallback
+}
+
+func int64OrDefault(ptr *int64, fallback int64) int64 {
+	if ptr != nil {
+		return *ptr
+	}
+	return fallback
 }

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"m3_web_backend/internal/config"
 	"m3_web_backend/internal/db"
@@ -17,7 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func setupTestRouter(t *testing.T) (*gin.Engine, string, string) {
+func setupTestRouter(t *testing.T, opts ...func(*config.AppConfig)) (*gin.Engine, string, string) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
@@ -36,14 +37,19 @@ func setupTestRouter(t *testing.T) (*gin.Engine, string, string) {
 	}
 
 	cfg := config.AppConfig{
-		Port:           "8301",
-		CookieName:     "access_token",
-		JWTSecret:      "test-secret-key-at-least-32-characters-long",
-		JWTTTLSeconds:  3600,
-		InternalAPIKey: "internal-test-key",
-		DBPath:         dbPath,
-		ScriptsDir:     scriptsDir,
-		AllowedOrigins: []string{"http://localhost:8300"},
+		Port:                  "8301",
+		CookieName:            "access_token",
+		LoginURL:              "http://localhost:8300/login",
+		JWTSecret:             "test-secret-key-at-least-32-characters-long",
+		JWTTTLSeconds:         3600,
+		InternalAPIKey:        "internal-test-key",
+		RequireInternalAPIKey: false,
+		DBPath:                dbPath,
+		ScriptsDir:            scriptsDir,
+		AllowedOrigins:        []string{"http://localhost:8300"},
+	}
+	for _, fn := range opts {
+		fn(&cfg)
 	}
 
 	r := NewRouter(conn, cfg, nil)
@@ -104,13 +110,13 @@ func assertErrorJSON(t *testing.T, w *httptest.ResponseRecorder, expectedCode in
 	if w.Code != expectedCode {
 		t.Fatalf("expected status %d, got %d body=%s", expectedCode, w.Code, w.Body.String())
 	}
-	var errResp map[string]string
-	if err := json.Unmarshal(w.Body.Bytes(), &errResp); err != nil || errResp["error"] == "" {
+	var errResp map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &errResp); err != nil || errResp["error"] == "" || errResp["error"] == nil {
 		t.Fatalf("expected JSON {\"error\":\"...\"}, got %s", w.Body.String())
 	}
 }
 
-func TestHealthAndAuthRBAC(t *testing.T) {
+func TestHealthAuthVerifyAndRBAC(t *testing.T) {
 	r, adminToken, userToken := setupTestRouter(t)
 
 	// Health endpoint
@@ -123,13 +129,48 @@ func TestHealthAndAuthRBAC(t *testing.T) {
 	w = doJSON(r, http.MethodPost, "/api/auth/login", "", "", map[string]string{"username": "admin", "password": "wrong"})
 	assertErrorJSON(t, w, http.StatusUnauthorized)
 
-	// Cookie token vs Bearer token both work (Testcase #20)
-	req := httptest.NewRequest(http.MethodGet, "/api/sites", nil)
-	req.AddCookie(&http.Cookie{Name: "access_token", Value: userToken})
-	wCookie := httptest.NewRecorder()
-	r.ServeHTTP(wCookie, req)
-	if wCookie.Code != http.StatusOK {
-		t.Fatalf("cookie auth expected 200, got %d body=%s", wCookie.Code, wCookie.Body.String())
+	// Login sets both access_token and m3_token cookies (Module 1 Row 9)
+	wLogin := doJSON(r, http.MethodPost, "/api/auth/login", "", "", map[string]string{"username": "minh", "password": "123456"})
+	hasM3Cookie := false
+	for _, ck := range wLogin.Result().Cookies() {
+		if ck.Name == "m3_token" && ck.Value != "" {
+			hasM3Cookie = true
+		}
+	}
+	if !hasM3Cookie {
+		t.Fatalf("expected m3_token cookie set on login")
+	}
+
+	// Module 1 GET /api/auth/verify?site_id=... via m3_token cookie (Row 9)
+	req := httptest.NewRequest(http.MethodGet, "/api/auth/verify?site_id=site_google", nil)
+	req.AddCookie(&http.Cookie{Name: "m3_token", Value: userToken})
+	wVerify := httptest.NewRecorder()
+	r.ServeHTTP(wVerify, req)
+	if wVerify.Code != http.StatusOK {
+		t.Fatalf("m3_token verify expected 200, got %d body=%s", wVerify.Code, wVerify.Body.String())
+	}
+	var verifyBody struct {
+		UserID   string   `json:"user_id"`
+		Username string   `json:"username"`
+		Roles    []string `json:"roles"`
+	}
+	_ = json.Unmarshal(wVerify.Body.Bytes(), &verifyBody)
+	if verifyBody.UserID != "user_001" || verifyBody.Username != "minh" || len(verifyBody.Roles) != 1 || verifyBody.Roles[0] != "user" {
+		t.Fatalf("unexpected /api/auth/verify payload: %s", wVerify.Body.String())
+	}
+
+	// Missing token -> 401 with login_url
+	w = doJSON(r, http.MethodGet, "/api/auth/verify?site_id=site_google", "", "", nil)
+	assertErrorJSON(t, w, http.StatusUnauthorized)
+
+	// Forbidden site -> 403
+	w = doJSON(r, http.MethodGet, "/api/auth/verify?site_id=site_youtube", userToken, "", nil)
+	assertErrorJSON(t, w, http.StatusForbidden)
+
+	// Admin allowed on site_youtube -> 200
+	w = doJSON(r, http.MethodGet, "/api/auth/verify?site_id=site_youtube", adminToken, "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("admin verify on site_youtube expected 200, got %d", w.Code)
 	}
 
 	// User role blocked from admin write route -> 403 (Testcase #19)
@@ -139,22 +180,11 @@ func TestHealthAndAuthRBAC(t *testing.T) {
 		"target_url": "https://example.com",
 	})
 	assertErrorJSON(t, w, http.StatusForbidden)
-
-	// Check site access permissions (Testcase #18)
-	w = doJSON(r, http.MethodGet, "/api/v1/auth/check-access?site_id=site_youtube", userToken, "", nil)
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("user access to site_youtube expected 403, got %d", w.Code)
-	}
-	w = doJSON(r, http.MethodGet, "/api/v1/auth/check-access?site_id=site_youtube", adminToken, "", nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("admin access to site_youtube expected 200, got %d", w.Code)
-	}
 }
 
 func TestSiteCRUDValidationAndRollback(t *testing.T) {
 	r, adminToken, _ := setupTestRouter(t)
 
-	// Invalid inputs -> 400 with {"error": "..."} (Testcase #2, #8, #13)
 	badCases := []map[string]interface{}{
 		{"site_id": "Site-Sai", "name": "Bad", "target_url": "https://example.com"},
 		{"site_id": "site_ok", "name": "Bad URL", "target_url": "khong-phai-url"},
@@ -165,21 +195,23 @@ func TestSiteCRUDValidationAndRollback(t *testing.T) {
 		assertErrorJSON(t, w, http.StatusBadRequest)
 	}
 
-	// Create valid site
 	w := doJSON(r, http.MethodPost, "/api/sites", adminToken, "", map[string]interface{}{
-		"site_id":      "site_docs",
-		"name":         "Docs v1",
-		"target_url":   "https://docs.example.com",
-		"path_prefix":  "/docs",
-		"host":         "docs.local",
-		"port":         8080,
-		"auth_required": true,
+		"site_id":                 "site_docs",
+		"name":                    "Docs v1",
+		"target_url":              "https://docs.example.com",
+		"path_prefix":             "/docs",
+		"host":                    "docs.local",
+		"port":                    8080,
+		"auth_required":           true,
+		"credential_injection":    true,
+		"cred_type":               []string{"api_key"},
+		"contract_a_timeout_ms":   8000,
+		"max_intercept_body_bytes": 524288,
 	})
 	if w.Code != http.StatusCreated {
 		t.Fatalf("create site expected 201, got %d body=%s", w.Code, w.Body.String())
 	}
 
-	// Duplicate site_id -> 409
 	w = doJSON(r, http.MethodPost, "/api/sites", adminToken, "", map[string]interface{}{
 		"site_id":    "site_docs",
 		"name":       "Duplicate",
@@ -187,7 +219,6 @@ func TestSiteCRUDValidationAndRollback(t *testing.T) {
 	})
 	assertErrorJSON(t, w, http.StatusConflict)
 
-	// Update site -> creates v2
 	w = doJSON(r, http.MethodPut, "/api/sites/site_docs", adminToken, "", map[string]interface{}{
 		"name":        "Docs v2",
 		"target_url":  "https://new.example.com",
@@ -198,14 +229,13 @@ func TestSiteCRUDValidationAndRollback(t *testing.T) {
 		t.Fatalf("update site expected 200, got %d body=%s", w.Code, w.Body.String())
 	}
 
-	// Rollback to v1 -> creates v3 with v1 target_url & name (Testcase #2)
 	w = doJSON(r, http.MethodPost, "/api/sites/site_docs/rollback", adminToken, "", map[string]int{"version": 1})
 	if w.Code != http.StatusOK {
 		t.Fatalf("rollback site expected 200, got %d body=%s", w.Code, w.Body.String())
 	}
 	var restored models.Site
 	_ = json.Unmarshal(w.Body.Bytes(), &restored)
-	if restored.Name != "Docs v1" || restored.TargetURL != "https://docs.example.com" {
+	if restored.Name != "Docs v1" || restored.TargetURL != "https://docs.example.com" || !restored.CredentialInjection {
 		t.Fatalf("rollback did not restore v1 snapshot: %+v", restored)
 	}
 
@@ -219,7 +249,17 @@ func TestSiteCRUDValidationAndRollback(t *testing.T) {
 		t.Fatalf("expected 3 site versions after rollback, got %d", len(versions))
 	}
 
-	// Delete site -> GET no longer includes it
+	// Internal sites endpoint for Module 1 (Row 7, no login required)
+	w = doJSON(r, http.MethodGet, "/api/internal/sites", "", "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("internal sites expected 200, got %d body=%s", w.Code, w.Body.String())
+	}
+	var internalResp models.InternalSitesResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &internalResp)
+	if internalResp.Version == "" || len(internalResp.Sites) < 2 {
+		t.Fatalf("unexpected internal sites response: %+v", internalResp)
+	}
+
 	w = doJSON(r, http.MethodDelete, "/api/sites/site_docs", adminToken, "", nil)
 	if w.Code != http.StatusOK {
 		t.Fatalf("delete site expected 200, got %d", w.Code)
@@ -228,10 +268,9 @@ func TestSiteCRUDValidationAndRollback(t *testing.T) {
 	assertErrorJSON(t, w, http.StatusNotFound)
 }
 
-func TestScriptVersioningRollbackAndContractB(t *testing.T) {
+func TestScriptVersioningRollbackAndModule1Module2(t *testing.T) {
 	r, adminToken, _ := setupTestRouter(t)
 
-	// Upload v1 via multipart/form-data (Testcase #9 & #14)
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	fw, _ := mw.CreateFormFile("file", "modify_google.py")
@@ -247,7 +286,6 @@ func TestScriptVersioningRollbackAndContractB(t *testing.T) {
 		t.Fatalf("upload v1 expected 201, got %d body=%s", w.Code, w.Body.String())
 	}
 
-	// Reject unsupported extension and path traversal
 	w = doJSON(r, http.MethodPost, "/api/sites/site_google/scripts", adminToken, "", map[string]string{
 		"script_name": "../hack.py",
 		"content":     "print(1)",
@@ -260,7 +298,6 @@ func TestScriptVersioningRollbackAndContractB(t *testing.T) {
 	})
 	assertErrorJSON(t, w, http.StatusBadRequest)
 
-	// PUT creates v2
 	w = doJSON(r, http.MethodPut, "/api/sites/site_google/scripts/modify_google.py", adminToken, "", map[string]string{
 		"content": "def handle(request, response):\n    return 'v2'\n",
 	})
@@ -268,101 +305,122 @@ func TestScriptVersioningRollbackAndContractB(t *testing.T) {
 		t.Fatalf("put v2 expected 200, got %d body=%s", w.Code, w.Body.String())
 	}
 
-	// Versions lists v1 and v2
-	w = doJSON(r, http.MethodGet, "/api/sites/site_google/scripts/modify_google.py/versions", adminToken, "", nil)
+	// Module 1 path (Row 8): /api/internal/sites/{site_id}/scripts/{script_name} returns plain content
+	w = doJSON(r, http.MethodGet, "/api/internal/sites/site_google/scripts/modify_google.py", "", "", nil)
 	if w.Code != http.StatusOK {
-		t.Fatalf("versions expected 200, got %d", w.Code)
-	}
-	var vers []models.ScriptVersion
-	_ = json.Unmarshal(w.Body.Bytes(), &vers)
-	if len(vers) != 2 {
-		t.Fatalf("expected 2 versions, got %d", len(vers))
-	}
-
-	// Contract B returns v2
-	w = doJSON(r, http.MethodGet, "/contract-b/scripts/site_google/modify_google.py", "", "internal-test-key", nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("contract-b script expected 200, got %d body=%s", w.Code, w.Body.String())
+		t.Fatalf("module1 script fetch expected 200, got %d body=%s", w.Code, w.Body.String())
 	}
 	var cb models.ContractBScriptResponse
 	_ = json.Unmarshal(w.Body.Bytes(), &cb)
-	decoded, _ := base64.StdEncoding.DecodeString(cb.ContentBase64)
-	if cb.Version != 2 || string(decoded) != "def handle(request, response):\n    return 'v2'\n" {
-		t.Fatalf("unexpected contract-b v2 response: %+v decoded=%q", cb, string(decoded))
+	if cb.Version != 2 || cb.Content != "def handle(request, response):\n    return 'v2'\n" {
+		t.Fatalf("unexpected module1 script response: %+v", cb)
 	}
 
-	// Rollback to v1 -> creates v3 with v1 content (Testcase #9 & #10)
+	// Rollback to v1 -> creates v3 with v1 content
 	w = doJSON(r, http.MethodPost, "/api/sites/site_google/scripts/modify_google.py/rollback", adminToken, "", map[string]int{"version": 1})
 	if w.Code != http.StatusOK {
 		t.Fatalf("rollback expected 200, got %d body=%s", w.Code, w.Body.String())
 	}
 
-	w = doJSON(r, http.MethodGet, "/api/internal/scripts/site_google/modify_google.py", "", "internal-test-key", nil)
+	// Contract B returns v3 with both content and content_base64
+	w = doJSON(r, http.MethodGet, "/contract-b/scripts/site_google/modify_google.py", "", "", nil)
 	if w.Code != http.StatusOK {
-		t.Fatalf("internal script after rollback expected 200, got %d", w.Code)
+		t.Fatalf("contract-b script after rollback expected 200, got %d", w.Code)
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &cb)
-	decoded, _ = base64.StdEncoding.DecodeString(cb.ContentBase64)
-	if cb.Version != 3 || string(decoded) != "def handle(request, response):\n    return 'v1-tieng-viet'\n" {
-		t.Fatalf("expected v3 carrying v1 content, got version=%d content=%q", cb.Version, string(decoded))
+	decoded, _ := base64.StdEncoding.DecodeString(cb.ContentBase64)
+	if cb.Version != 3 || cb.Content != "def handle(request, response):\n    return 'v1-tieng-viet'\n" || string(decoded) != cb.Content {
+		t.Fatalf("expected v3 carrying v1 content, got version=%d content=%q", cb.Version, cb.Content)
 	}
 
-	// Missing script -> 404
-	w = doJSON(r, http.MethodGet, "/contract-b/scripts/site_google/missing.py", "", "internal-test-key", nil)
+	w = doJSON(r, http.MethodGet, "/api/internal/sites/site_google/scripts/missing.py", "", "", nil)
 	assertErrorJSON(t, w, http.StatusNotFound)
 }
 
-func TestCredentialsUpsertAndInternalRules(t *testing.T) {
-	r, adminToken, _ := setupTestRouter(t)
+func TestCredentialsPushAndModule5Rules(t *testing.T) {
+	synced := make(chan models.Module2CredentialPayload, 2)
+	mockM2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p models.Module2CredentialPayload
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		synced <- p
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"error":""}`))
+	}))
+	defer mockM2.Close()
 
-	// Missing API key on internal route -> 401
-	w := doJSON(r, http.MethodGet, "/api/internal/credentials/site_google/user_001", "", "", nil)
-	assertErrorJSON(t, w, http.StatusUnauthorized)
+	r, adminToken, _ := setupTestRouter(t, func(cfg *config.AppConfig) {
+		cfg.Module2CredentialURL = mockM2.URL
+	})
 
 	// Missing pair -> 404
-	w = doJSON(r, http.MethodGet, "/api/internal/credentials/site_google/user_001", "", "internal-test-key", nil)
+	w := doJSON(r, http.MethodGet, "/api/internal/credentials/site_google/user_001", "", "", nil)
 	assertErrorJSON(t, w, http.StatusNotFound)
 
-	// Register credential -> 201
-	w = doJSON(r, http.MethodPost, "/api/internal/credentials", "", "internal-test-key", map[string]string{
-		"site_id": "site_google",
-		"user_id": "user_001",
-		"type":    "session",
-		"value":   "SID=abc",
+	// Register basic_auth via Module 2 style payload -> pushes to Module 2 (Row 4)
+	w = doJSON(r, http.MethodPost, "/api/credentials", adminToken, "", map[string]string{
+		"site_id":   "site_google",
+		"user_id":   "user_001",
+		"cred_type": "basic_auth",
+		"username":  "bob_remote",
+		"password":  "remote_pass",
 	})
 	if w.Code != http.StatusCreated {
-		t.Fatalf("register credential expected 201, got %d body=%s", w.Code, w.Body.String())
+		t.Fatalf("register basic_auth expected 201, got %d body=%s", w.Code, w.Body.String())
 	}
 
-	// Re-register same (site_id, user_id) -> updates existing record, no duplicate (Testcase #11)
-	w = doJSON(r, http.MethodPost, "/api/internal/credentials", "", "internal-test-key", map[string]string{
+	select {
+	case p := <-synced:
+		if p.CredType != "basic_auth" || p.Username != "bob_remote" || p.Password != "remote_pass" {
+			t.Fatalf("unexpected Module 2 register push payload: %+v", p)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for Module 2 credential sync push")
+	}
+
+	// Re-register same (site_id, user_id) as api_key -> updates existing record (Testcase #11)
+	w = doJSON(r, http.MethodPost, "/api/internal/credentials", "", "", map[string]string{
 		"site_id": "site_google",
 		"user_id": "user_001",
 		"type":    "API key",
-		"value":   "secret-updated",
+		"value":   "sk-secret-updated",
 	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("re-register credential expected 200 update, got %d body=%s", w.Code, w.Body.String())
 	}
 
-	w = doJSON(r, http.MethodGet, "/api/credentials", adminToken, "", nil)
-	var creds []models.Credential
-	_ = json.Unmarshal(w.Body.Bytes(), &creds)
-	if len(creds) != 1 || creds[0].Type != "api_key" || creds[0].Value != "secret-updated" {
-		t.Fatalf("expected 1 updated credential, got %+v", creds)
+	w = doJSON(r, http.MethodGet, "/api/internal/credentials/site_google/user_001", "", "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("get internal credential expected 200, got %d", w.Code)
+	}
+	var credResp struct {
+		Type        string                            `json:"type"`
+		Value       string                            `json:"value"`
+		Credentials []models.Module2CredentialPayload `json:"credentials"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &credResp)
+	if credResp.Type != "api_key" || credResp.Value != "sk-secret-updated" || len(credResp.Credentials) != 1 || credResp.Credentials[0].APIKey != "sk-secret-updated" {
+		t.Fatalf("unexpected internal credential response: %+v", credResp)
 	}
 
-	// Contract B config (Module 1), sensitive-routes (Module 4), traffic-rules (Module 5)
-	w = doJSON(r, http.MethodGet, "/contract-b/config", "", "internal-test-key", nil)
+	// Module 5 GET /api/internal/rules (Row 14 + m5_quota main.go limit_bytes check)
+	w = doJSON(r, http.MethodGet, "/api/internal/rules", "", "", nil)
 	if w.Code != http.StatusOK {
-		t.Fatalf("contract-b config expected 200, got %d", w.Code)
+		t.Fatalf("internal rules expected 200, got %d body=%s", w.Code, w.Body.String())
 	}
-	w = doJSON(r, http.MethodGet, "/contract-b/sensitive-routes", "", "internal-test-key", nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("contract-b sensitive-routes expected 200, got %d", w.Code)
+	var rulesResp models.TrafficRulesResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &rulesResp)
+	if len(rulesResp.RateLimits) == 0 || len(rulesResp.RateLimits[0].Limits) == 0 || len(rulesResp.QuotaLimits) == 0 || rulesResp.QuotaLimits[0].LimitBytes <= 0 {
+		t.Fatalf("unexpected Module 5 rules response: %+v", rulesResp)
 	}
-	w = doJSON(r, http.MethodGet, "/contract-b/traffic-rules", "", "internal-test-key", nil)
+
+	// Optional X-API-Key enforcement when REQUIRE_INTERNAL_API_KEY=true
+	rStrict, _, _ := setupTestRouter(t, func(cfg *config.AppConfig) {
+		cfg.RequireInternalAPIKey = true
+	})
+	w = doJSON(rStrict, http.MethodGet, "/api/internal/sites", "", "", nil)
+	assertErrorJSON(t, w, http.StatusUnauthorized)
+	w = doJSON(rStrict, http.MethodGet, "/api/internal/sites", "", "internal-test-key", nil)
 	if w.Code != http.StatusOK {
-		t.Fatalf("contract-b traffic-rules expected 200, got %d", w.Code)
+		t.Fatalf("strict internal sites with key expected 200, got %d", w.Code)
 	}
 }

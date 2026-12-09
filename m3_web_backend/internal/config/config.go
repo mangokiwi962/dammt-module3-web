@@ -10,23 +10,27 @@ import (
 
 // AppConfig holds runtime configuration loaded from YAML and environment variables.
 type AppConfig struct {
-	Port                 string
-	CookieName           string
-	JWTSecret            string
-	JWTTTLSeconds        int
-	InternalAPIKey       string
-	DBPath               string
-	ScriptsDir           string
-	LogFile              string
-	AllowedOrigins       []string
-	Module2CredentialURL string
-	SeedDemoData         bool
+	Port                  string
+	CookieName            string
+	LoginURL              string
+	JWTSecret             string
+	JWTTTLSeconds         int
+	InternalAPIKey        string
+	RequireInternalAPIKey bool
+	DBPath                string
+	ScriptsDir            string
+	LogFile               string
+	AllowedOrigins        []string
+	Module2CredentialURL  string
+	Module2APIKey         string
+	SeedDemoData          bool
 }
 
 type yamlConfig struct {
 	Server struct {
 		Port          int    `yaml:"port"`
 		CookieName    string `yaml:"cookie_name"`
+		LoginURL      string `yaml:"login_url"`
 		JWTTTLSeconds int    `yaml:"jwt_ttl_seconds"`
 	} `yaml:"server"`
 	Storage struct {
@@ -47,6 +51,7 @@ func Load(yamlPath string) AppConfig {
 	cfg := AppConfig{
 		Port:           "8301",
 		CookieName:     "access_token",
+		LoginURL:       "/login",
 		JWTTTLSeconds:  3600,
 		DBPath:         "./data/m3.db",
 		ScriptsDir:     "./data/scripts",
@@ -64,6 +69,9 @@ func Load(yamlPath string) AppConfig {
 				}
 				if parsed.Server.CookieName != "" {
 					cfg.CookieName = parsed.Server.CookieName
+				}
+				if parsed.Server.LoginURL != "" {
+					cfg.LoginURL = parsed.Server.LoginURL
 				}
 				if parsed.Server.JWTTTLSeconds > 0 {
 					cfg.JWTTTLSeconds = parsed.Server.JWTTTLSeconds
@@ -91,11 +99,17 @@ func Load(yamlPath string) AppConfig {
 	if v := strings.TrimSpace(os.Getenv("COOKIE_NAME")); v != "" {
 		cfg.CookieName = v
 	}
+	if v := strings.TrimSpace(os.Getenv("LOGIN_URL")); v != "" {
+		cfg.LoginURL = v
+	}
 	if v := strings.TrimSpace(os.Getenv("JWT_SECRET")); v != "" {
 		cfg.JWTSecret = v
 	}
 	if v := strings.TrimSpace(os.Getenv("INTERNAL_API_KEY")); v != "" {
 		cfg.InternalAPIKey = v
+	}
+	if v := strings.TrimSpace(os.Getenv("REQUIRE_INTERNAL_API_KEY")); v != "" {
+		cfg.RequireInternalAPIKey = strings.EqualFold(v, "true") || v == "1"
 	}
 	if v := strings.TrimSpace(os.Getenv("DB_PATH")); v != "" {
 		cfg.DBPath = v
@@ -108,6 +122,9 @@ func Load(yamlPath string) AppConfig {
 	}
 	if v := strings.TrimSpace(os.Getenv("MODULE2_CREDENTIAL_URL")); v != "" {
 		cfg.Module2CredentialURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("MODULE2_API_KEY")); v != "" {
+		cfg.Module2APIKey = v
 	}
 	if v := strings.TrimSpace(os.Getenv("ALLOWED_ORIGINS")); v != "" {
 		parts := strings.Split(v, ",")

@@ -15,7 +15,7 @@ const (
 	ContextRole     = "auth_role"
 )
 
-// ExtractToken reads a JWT from Authorization: Bearer or cookie (matching Testcase #20).
+// ExtractToken reads a JWT from Authorization: Bearer or cookies (access_token, m3_token, token).
 func ExtractToken(c *gin.Context, cookieName string) string {
 	const prefix = "Bearer "
 	header := c.GetHeader("Authorization")
@@ -26,14 +26,14 @@ func ExtractToken(c *gin.Context, cookieName string) string {
 		}
 	}
 
-	if cookieName != "" {
-		if token, err := c.Cookie(cookieName); err == nil && strings.TrimSpace(token) != "" {
+	cookieNames := []string{cookieName, "m3_token", "token"}
+	for _, name := range cookieNames {
+		if name == "" {
+			continue
+		}
+		if token, err := c.Cookie(name); err == nil && strings.TrimSpace(token) != "" {
 			return strings.TrimSpace(token)
 		}
-	}
-	// Fallback cookie name "token" in case client uses generic cookie name.
-	if token, err := c.Cookie("token"); err == nil && strings.TrimSpace(token) != "" {
-		return strings.TrimSpace(token)
 	}
 	return ""
 }

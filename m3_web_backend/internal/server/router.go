@@ -11,7 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// NewRouter constructs the Gin engine with all Web UI, Auth/RBAC, Contract B, and WebSocket routes.
+// NewRouter constructs the Gin engine with all Web UI, Auth/RBAC, Contract B, and internal module routes.
 func NewRouter(conn *sql.DB, cfg config.AppConfig, hub *ws.Hub) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Logger(), gin.Recovery(), middleware.CORS(cfg.AllowedOrigins))
@@ -24,17 +24,18 @@ func NewRouter(conn *sql.DB, cfg config.AppConfig, hub *ws.Hub) *gin.Engine {
 	credH := &handlers.CredentialHandler{
 		DB:                   conn,
 		Module2CredentialURL: cfg.Module2CredentialURL,
-		InternalAPIKey:       cfg.InternalAPIKey,
+		Module2APIKey:        cfg.Module2APIKey,
 	}
 	trafficH := &handlers.TrafficHandler{DB: conn, Hub: hub}
 	srH := &handlers.SensitiveRouteHandler{DB: conn}
 	trH := &handlers.TrafficRuleHandler{DB: conn}
 	contractH := &handlers.ContractBHandler{DB: conn}
 
-	// Public health and authentication endpoints.
+	// Public health and authentication endpoints (including Module 1's GET /api/auth/verify?site_id=...).
 	r.GET("/health", healthH.Health)
 	r.POST("/api/auth/login", authH.Login)
 	r.POST("/api/auth/logout", authH.Logout)
+	r.GET("/api/auth/verify", authH.Verify)
 	r.POST("/api/v1/auth/login", authH.Login)
 	r.GET("/api/v1/auth/verify", authH.Verify)
 	r.GET("/api/v1/auth/check-access", authH.CheckAccess)
@@ -44,26 +45,30 @@ func NewRouter(conn *sql.DB, cfg config.AppConfig, hub *ws.Hub) *gin.Engine {
 		r.GET("/ws/traffic", hub.HandleWS)
 	}
 
-	// Internal / Contract B routes (mounted on both /contract-b and /api/internal for M1/M2/M4/M5 and nginx block rules).
+	// Internal / Contract B routes on proxy_system (blocked externally by nginx).
 	registerInternal := func(group *gin.RouterGroup) {
+		group.GET("/sites", contractH.GetConfig)
 		group.GET("/config", contractH.GetConfig)
+		group.GET("/sites/:site_id/scripts/:script_name", contractH.GetScript)
 		group.GET("/scripts/:site_id/:script_name", contractH.GetScript)
+		group.GET("/credentials", credH.ListInternal)
 		group.GET("/credentials/:site_id/:user_id", credH.GetBySiteAndUser)
 		group.POST("/credentials", credH.Upsert)
 		group.PUT("/credentials", credH.Upsert)
 		group.GET("/sensitive-routes", srH.List)
+		group.GET("/rules", trH.Get)
 		group.GET("/traffic-rules", trH.Get)
 		group.POST("/traffic-events", trafficH.Ingest)
 	}
 
-	internalKey := middleware.RequireInternalAPIKey(cfg.InternalAPIKey)
+	internalKey := middleware.RequireInternalAPIKey(cfg.RequireInternalAPIKey, cfg.InternalAPIKey)
 	contractGroup := r.Group("/contract-b", internalKey)
 	registerInternal(contractGroup)
 
 	apiInternalGroup := r.Group("/api/internal", internalKey)
 	registerInternal(apiInternalGroup)
 
-	// Module 1 can also post traffic events directly to /api/traffic-events with internal key (or open if INTERNAL_API_KEY unset).
+	r.GET("/rules.json", internalKey, trH.Get)
 	r.POST("/api/traffic-events", internalKey, trafficH.Ingest)
 
 	// Authenticated Web UI API endpoints.
@@ -81,7 +86,7 @@ func NewRouter(conn *sql.DB, cfg config.AppConfig, hub *ws.Hub) *gin.Engine {
 		apiAuth.GET("/traffic-events", trafficH.List)
 		apiAuth.GET("/traffic-events/:event_id", trafficH.Get)
 
-		// Admin-only management routes (Testcase #19: user role gets 403).
+		// Admin-only management routes.
 		admin := apiAuth.Group("", middleware.RequireRole("admin"))
 		{
 			admin.POST("/sites", siteH.Create)

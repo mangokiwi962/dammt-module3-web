@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 
 	"m3_web_backend/internal/db"
@@ -21,17 +22,14 @@ type ContractBHandler struct {
 func (h *ContractBHandler) GetConfig(c *gin.Context) {
 	version, updatedAt, _ := db.GetVersion(h.DB, "config_version")
 
-	rows, err := h.DB.Query(
-		`SELECT site_id, name, target_url, path_prefix, host, port, auth_required, assigned_scripts, status, created_at, updated_at
-		 FROM sites WHERE status = 'active' ORDER BY created_at ASC`,
-	)
+	rows, err := h.DB.Query(`SELECT ` + siteSelectColumns + ` FROM sites ORDER BY created_at ASC`)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to query active config"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to query site config"})
 		return
 	}
 	defer rows.Close()
 
-	sites := make([]models.ContractBConfigSite, 0)
+	sites := make([]models.InternalSiteConfig, 0)
 	for rows.Next() {
 		s, err := scanSite(rows)
 		if err != nil {
@@ -42,22 +40,45 @@ func (h *ContractBHandler) GetConfig(c *gin.Context) {
 		if len(s.AssignedScripts) > 0 {
 			primaryScript = s.AssignedScripts[0]
 		}
-		sites = append(sites, models.ContractBConfigSite{
-			SiteID:          s.SiteID,
-			Name:            s.Name,
-			TargetURL:       s.TargetURL,
-			PathPrefix:      s.PathPrefix,
-			Host:            s.Host,
-			Port:            s.Port,
-			AuthRequired:    s.AuthRequired,
-			ScriptName:      primaryScript,
-			AssignedScripts: s.AssignedScripts,
-			Status:          s.Status,
+		hosts := []string{}
+		if strings.TrimSpace(s.Host) != "" {
+			hosts = []string{s.Host}
+		}
+		ports := []int{}
+		if s.Port > 0 {
+			ports = []int{s.Port}
+		}
+
+		sites = append(sites, models.InternalSiteConfig{
+			SiteID:                 s.SiteID,
+			Name:                   s.Name,
+			Enabled:                s.Status == "active",
+			Status:                 s.Status,
+			TargetURL:              s.TargetURL,
+			Upstream:               s.TargetURL,
+			PathPrefix:             s.PathPrefix,
+			StripPathPrefix:        s.StripPathPrefix,
+			Host:                   s.Host,
+			Hosts:                  hosts,
+			Port:                   s.Port,
+			Ports:                  ports,
+			ScriptName:             primaryScript,
+			AssignedScripts:        s.AssignedScripts,
+			Intercept:              primaryScript != "",
+			AuthRequired:           s.AuthRequired,
+			AssetProxyEnabled:      s.AssetProxyEnabled,
+			FlareSolverrEnabled:    s.FlareSolverrEnabled,
+			FlareSolverrMaxTimeout: s.FlareSolverrMaxTimeout,
+			ContractATimeoutMs:     s.ContractATimeoutMs,
+			MaxInterceptBodyBytes:  s.MaxInterceptBodyBytes,
+			CredentialInjection:    s.CredentialInjection,
+			CredType:               s.CredType,
+			CacheTTLSeconds:        s.CacheTTLSeconds,
 		})
 	}
 
-	c.JSON(http.StatusOK, models.ContractBConfigResponse{
-		Version:   version,
+	c.JSON(http.StatusOK, models.InternalSitesResponse{
+		Version:   "v" + strconv.Itoa(version),
 		UpdatedAt: updatedAt,
 		Sites:     sites,
 	})
@@ -95,6 +116,7 @@ func (h *ContractBHandler) GetScript(c *gin.Context) {
 		Language:      sv.Language,
 		Version:       sv.Version,
 		EntryPoint:    sv.EntryPoint,
+		Content:       string(rawBytes),
 		ContentBase64: base64.StdEncoding.EncodeToString(rawBytes),
 		Status:        sv.Status,
 	})

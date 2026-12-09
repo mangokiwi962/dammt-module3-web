@@ -8,10 +8,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// RequireInternalAPIKey guards machine-to-machine Contract B / internal endpoints when configured.
-func RequireInternalAPIKey(expectedKey string) gin.HandlerFunc {
+// RequireInternalAPIKey optionally enforces X-API-Key when enabled (disabled by default on proxy_system per integration sheet).
+func RequireInternalAPIKey(enabled bool, expectedKey string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if strings.TrimSpace(expectedKey) == "" {
+		if !enabled || strings.TrimSpace(expectedKey) == "" {
 			c.Next()
 			return
 		}

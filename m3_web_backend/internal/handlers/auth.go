@@ -15,7 +15,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-// AuthHandler provides login, logout, verify, and site-access endpoints compatible with Minh's auth-api.
+// AuthHandler provides login, logout, verify, and site-access endpoints for Web UI, Minh, and Module 1.
 type AuthHandler struct {
 	DB  *sql.DB
 	Cfg config.AppConfig
@@ -69,6 +69,9 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	allowedSites := loadAllowedSites(h.DB, roleID)
 	c.SetSameSite(http.SameSiteLaxMode)
 	c.SetCookie(h.Cfg.CookieName, token, h.Cfg.JWTTTLSeconds, "/", "", false, true)
+	if h.Cfg.CookieName != "m3_token" {
+		c.SetCookie("m3_token", token, h.Cfg.JWTTTLSeconds, "/", "", false, true)
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"access_token": token,
@@ -91,25 +94,48 @@ func (h *AuthHandler) Login(c *gin.Context) {
 func (h *AuthHandler) Logout(c *gin.Context) {
 	c.SetSameSite(http.SameSiteLaxMode)
 	c.SetCookie(h.Cfg.CookieName, "", -1, "/", "", false, true)
+	if h.Cfg.CookieName != "m3_token" {
+		c.SetCookie("m3_token", "", -1, "/", "", false, true)
+	}
 	c.JSON(http.StatusOK, gin.H{"message": "logged out"})
 }
 
+// Verify handles both GET /api/auth/verify?site_id=... (Module 1 Row 9) and /api/v1/auth/verify.
 func (h *AuthHandler) Verify(c *gin.Context) {
 	tokenString := middleware.ExtractToken(c, h.Cfg.CookieName)
 	if tokenString == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "missing or invalid bearer token"})
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"error":     "missing or invalid bearer token",
+			"login_url": h.Cfg.LoginURL,
+		})
 		return
 	}
 	claims, err := auth.ValidateJWT(h.Cfg.JWTSecret, tokenString)
 	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired token"})
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"error":     "invalid or expired token",
+			"login_url": h.Cfg.LoginURL,
+		})
 		return
 	}
+
+	if siteID := strings.TrimSpace(c.Query("site_id")); siteID != "" {
+		if !checkUserSiteAccess(h.DB, claims.Subject, siteID) {
+			c.JSON(http.StatusForbidden, gin.H{
+				"error":   "forbidden: user does not have access to this site",
+				"allowed": false,
+				"site_id": siteID,
+			})
+			return
+		}
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"valid":    true,
 		"user_id":  claims.Subject,
 		"username": claims.Username,
 		"role":     claims.Role,
+		"roles":    []string{claims.Role},
 	})
 }
 
